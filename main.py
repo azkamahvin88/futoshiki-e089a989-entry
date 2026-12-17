@@ -16,6 +16,9 @@ import sys
 sys.setrecursionlimit(10000)
 
 _TABLES = {}
+# Masks are at most 8 bits wide: a table lookup beats int.bit_count()
+# method calls in the MRV scan.
+_POPCOUNT = tuple(bin(i).count("1") for i in range(256))
 
 
 def tables(n):
@@ -29,13 +32,17 @@ def tables(n):
                     [rr * n + c for rr in range(n) if rr != r]))
         units = [tuple(r * n + c for c in range(n)) for r in range(n)]
         units += [tuple(r * n + c for r in range(n)) for c in range(n)]
-        t = (peers, units)
+        full = (1 << n) - 1
+        # keep_above[v]: values > v; keep_below[v]: values < v (v in 1..n)
+        keep_above = [full ^ ((1 << v) - 1) for v in range(n + 1)]
+        keep_below = [(1 << (v - 1)) - 1 if v else 0 for v in range(n + 1)]
+        t = (peers, units, keep_above, keep_below)
         _TABLES[n] = t
     return t
 
 
 def solve(n, givens, ineqs):
-    peers, units = tables(n)
+    peers, units, keep_above, keep_below = tables(n)
     m = n * n
     full = (1 << n) - 1
     succ = [[] for _ in range(m)]   # succ[a]: cells that must exceed a
@@ -52,17 +59,27 @@ def solve(n, givens, ineqs):
             dom[i] = 1 << (v - 1)
 
     def propagate(d, queue):
+        # Local bindings for the hot loop; bounds are only computed for
+        # cells that actually have inequality neighbours, and the keep
+        # masks come from precomputed tables instead of shift arithmetic.
         inq = bytearray(m)
         for i in queue:
             inq[i] = 1
+        append = queue.append
+        pop = queue.pop
+        peers_l = peers
+        succ_l = succ
+        pred_l = pred
+        above = keep_above
+        below = keep_below
         while queue:
-            i = queue.pop()
+            i = pop()
             inq[i] = 0
             mask = d[i]
             if not mask:
                 return False
             if not mask & (mask - 1):  # singleton: clear peers
-                for p in peers[i]:
+                for p in peers_l[i]:
                     pm = d[p]
                     if pm & mask:
                         nm = pm ^ mask
@@ -71,11 +88,12 @@ def solve(n, givens, ineqs):
                         d[p] = nm
                         if not inq[p]:
                             inq[p] = 1
-                            queue.append(p)
-            lo = (mask & -mask).bit_length()  # smallest candidate value
-            if lo > 1 or succ[i]:
-                keep = full ^ ((1 << lo) - 1)  # values > lo
-                for s in succ[i]:
+                            append(p)
+            s_list = succ_l[i]
+            if s_list:
+                # smallest candidate value; successors must exceed it
+                keep = above[(mask & -mask).bit_length()]
+                for s in s_list:
                     sm = d[s]
                     nm = sm & keep
                     if nm != sm:
@@ -84,11 +102,12 @@ def solve(n, givens, ineqs):
                         d[s] = nm
                         if not inq[s]:
                             inq[s] = 1
-                            queue.append(s)
-            hi = mask.bit_length()  # largest candidate value
-            if pred[i]:
-                keep = (1 << (hi - 1)) - 1  # values < hi
-                for p in pred[i]:
+                            append(s)
+            p_list = pred_l[i]
+            if p_list:
+                # largest candidate value; predecessors must stay below it
+                keep = below[mask.bit_length()]
+                for p in p_list:
                     pm = d[p]
                     nm = pm & keep
                     if nm != pm:
@@ -97,7 +116,7 @@ def solve(n, givens, ineqs):
                         d[p] = nm
                         if not inq[p]:
                             inq[p] = 1
-                            queue.append(p)
+                            append(p)
         return True
 
     def hidden_singles(d):
@@ -140,15 +159,17 @@ def solve(n, givens, ineqs):
         best = -1
         best_count = n + 1
         best_degree = -1
+        degree_l = degree
+        popcount = _POPCOUNT
         for i, mask in enumerate(d):
-            count = mask.bit_count()
+            count = popcount[mask]
             if 1 < count < best_count or (
                     count == best_count and count > 1
-                    and degree[i] > best_degree):
+                    and degree_l[i] > best_degree):
                 best = i
                 best_count = count
-                best_degree = degree[i]
-                if count == 2 and degree[i] == 4:
+                best_degree = degree_l[i]
+                if count == 2 and best_degree == 4:
                     break
         if best < 0:
             return d
@@ -179,7 +200,7 @@ def run(data):
     pos = 0
     t = nums[pos]
     pos += 1
-    out_lines = []
+    out = bytearray()
     for _ in range(t):
         n = nums[pos]
         k = nums[pos + 1]
@@ -193,9 +214,17 @@ def run(data):
             pos += 4
             ineqs.append((r1 * n + c1, r2 * n + c2))
         grid = solve(n, givens, ineqs)
+        # Values are single digits (1..8): build each row as bytes
+        # directly instead of allocating a str per cell.
+        width = 2 * n - 1
+        spaces = b" " * (n - 1)
         for r in range(n):
-            out_lines.append(" ".join(map(str, grid[r * n:(r + 1) * n])))
-    return ("\n".join(out_lines) + "\n").encode()
+            line = bytearray(width)
+            line[0::2] = bytes(v + 48 for v in grid[r * n:(r + 1) * n])
+            line[1::2] = spaces
+            out += line
+            out.append(10)
+    return bytes(out)
 
 
 def main():
